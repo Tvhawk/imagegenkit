@@ -1422,9 +1422,10 @@ def run_codex(a, cfg, spec, task):
                    f"commands or edit files.\n\n<prompt>\n{prompt}\n</prompt>\n\nThen reply with just: done")
     cmd = launcher(c) + ["exec", "--json", "--skip-git-repo-check", "-C", str(CODEX_WORKDIR), "-s", "read-only",
            "-c", "model_reasoning_effort=low"]
+    # the prompt goes before -i: codex's --image takes several values and would swallow a prompt after it
+    cmd.append(instruction)
     for r in refs:
         cmd += ["-i", str(r.resolve())]
-    cmd.append(instruction)
     log(f"Codex image_gen | {len(refs)} ref(s) | {', '.join(hints) or 'auto'} | n={a.n}")
     if a.dry_run:
         return log(show_cmd(cmd))
