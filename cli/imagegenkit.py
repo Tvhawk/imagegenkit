@@ -833,6 +833,182 @@ def image_convert(src, dst, fmt, quality=None, max_px=None):
     return dst.is_file() and dst.stat().st_size > 0
 
 
+# ---------- exact sizes (--fit) ----------
+# Providers only make certain shapes and sizes. --fit asks for the closest shape, then crops (or pads) and resizes the
+# result to the exact pixels, and stores the DPI so print software shows the right physical size.
+
+FIT_UNITS = {"px": None, "in": 1.0, "cm": 2.54, "mm": 25.4}  # units per inch
+FIT_MAX_SIDE, FIT_MAX_PIXELS = 20000, 150_000_000
+COMMON_ASPECTS = ["1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9"]  # what most APIs accept
+
+
+def fit_spec(text, cfg, mode=None, dpi=None):
+    """'2790x2460', '9.3x8.2in' or the name of a saved size -> {w, h, mode, dpi} in pixels."""
+    text = str(text).strip()
+    saved = next((s for s in cfg.get("custom_sizes") or [] if isinstance(s, dict)
+                  and str(s.get("name", "")).strip().lower() == text.lower()), None)
+    if saved:
+        w, h, unit = saved.get("w"), saved.get("h"), str(saved.get("unit") or "px")
+        mode, dpi = mode or saved.get("mode"), dpi or saved.get("dpi")
+    else:
+        m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*[x×]\s*(\d+(?:\.\d+)?)\s*(px|in|cm|mm)?", text, re.I)
+        if not m:
+            names = ", ".join(str(s.get("name")) for s in cfg.get("custom_sizes") or [] if isinstance(s, dict))
+            die(f"bad --fit {text!r}, expected like 2790x2460, 9.3x8.2in or a saved size" + (f" ({names})" if names else ""))
+        w, h, unit = m.group(1), m.group(2), (m.group(3) or "px").lower()
+    try:
+        w, h, dpi = float(w), float(h), float(dpi) if dpi else None
+        if unit != "px":
+            dpi = dpi or 300.0
+            w, h = w / FIT_UNITS[unit] * dpi, h / FIT_UNITS[unit] * dpi
+        w, h = round(w), round(h)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        die(f"the size {text!r} isn't valid")
+    if min(w, h) < 16 or max(w, h) > FIT_MAX_SIDE or w * h > FIT_MAX_PIXELS:
+        die(f"{w}x{h} pixels is out of range (16 to {FIT_MAX_SIDE} per side, {FIT_MAX_PIXELS // 1_000_000} megapixels at most)")
+    if dpi is not None and not 1 <= dpi <= 2400:
+        die("--dpi must be between 1 and 2400")
+    return {"w": w, "h": h, "mode": "pad" if mode == "pad" else "crop", "dpi": dpi}
+
+
+def prepare_fit(a, cfg):
+    """Turn --fit into the shape to ask the provider for; finish() makes the exact size."""
+    a.fit_to = None
+    if not getattr(a, "fit", None):
+        return
+    f = a.fit_to = fit_spec(a.fit, cfg, getattr(a, "fit_mode", None), getattr(a, "dpi", None))
+    r = f["w"] / f["h"]
+    g = math.gcd(f["w"], f["h"])
+    a.aspect = "3:1" if r > 3 else "1:3" if r < 1 / 3 else f"{f['w'] // g}:{f['h'] // g}"
+    a.size = None
+
+
+def request_aspect(a):
+    """--aspect as typed, or with --fit the closest one that APIs with a fixed list accept."""
+    if getattr(a, "fit_to", None):
+        return nearest_aspect(a.aspect, COMMON_ASPECTS)
+    w, h = parse_aspect(a.aspect)
+    return f"{w:g}:{h:g}"
+
+
+_FIT_SCRIPT = r"""
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Drawing
+$v = $env:IGK_RECT.Split(',') | ForEach-Object { [int]$_ }
+$src = [Drawing.Image]::FromFile($env:IGK_SRC)
+$pf = if ($env:IGK_ALPHA -eq '1') { [Drawing.Imaging.PixelFormat]::Format32bppArgb } else { [Drawing.Imaging.PixelFormat]::Format24bppRgb }
+$bmp = New-Object Drawing.Bitmap($v[0], $v[1], $pf)
+$dpi = [single]::Parse($env:IGK_DPI, [Globalization.CultureInfo]::InvariantCulture)
+if ($dpi -gt 0) { $bmp.SetResolution($dpi, $dpi) }
+$g = [Drawing.Graphics]::FromImage($bmp)
+$g.PageUnit = 'Pixel'
+$g.Clear($(if ($env:IGK_ALPHA -eq '1') { [Drawing.Color]::Transparent } else { [Drawing.Color]::White }))
+$g.InterpolationMode = 'HighQualityBicubic'; $g.PixelOffsetMode = 'HighQuality'; $g.CompositingQuality = 'HighQuality'
+$at = New-Object Drawing.Imaging.ImageAttributes
+$at.SetWrapMode([Drawing.Drawing2D.WrapMode]::TileFlipXY)
+$to = New-Object Drawing.Rectangle($v[2], $v[3], $v[4], $v[5])
+$g.DrawImage($src, $to, 0, 0, $src.Width, $src.Height, [Drawing.GraphicsUnit]::Pixel, $at)
+$g.Dispose(); $src.Dispose()
+if ($env:IGK_FMT -eq 'jpeg') {
+  $enc = [Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq 'image/jpeg' }
+  $ps = New-Object Drawing.Imaging.EncoderParameters(1)
+  $ps.Param[0] = New-Object Drawing.Imaging.EncoderParameter([Drawing.Imaging.Encoder]::Quality, [long]95)
+  $bmp.Save($env:IGK_DST, $enc, $ps)
+} else { $bmp.Save($env:IGK_DST, [Drawing.Imaging.ImageFormat]::Png) }
+$bmp.Dispose()
+"""
+
+
+def fit_rect(sw, sh, w, h, mode):
+    """Where the source goes on a w x h canvas: (x, y, width, height). 'crop' covers it, 'pad' stays inside."""
+    if mode == "pad":
+        s = min(w / sw, h / sh)
+        dw, dh = max(1, min(w, round(sw * s))), max(1, min(h, round(sh * s)))
+    else:
+        s = max(w / sw, h / sh)
+        dw, dh = max(w, round(sw * s)), max(h, round(sh * s))
+    return (w - dw) // 2, (h - dh) // 2, dw, dh
+
+
+def image_fit(src, dst, fit, fmt):
+    """Write src at exactly fit's size to dst ('png' or 'jpeg'). Returns True when dst has that size."""
+    info = image_info(src)
+    if not info or min(info[0], info[1]) <= 0:
+        return False
+    w, h = fit["w"], fit["h"]
+    rect = fit_rect(info[0], info[1], w, h, fit["mode"])
+    alpha = bool(info[2]) and fmt == "png"
+    Image = _pil()
+    if Image:
+        try:
+            with Image.open(src) as im:
+                im = im.convert("RGBA").resize(rect[2:], getattr(Image, "LANCZOS", 1))
+            out = Image.new("RGBA", (w, h), (255, 255, 255, 0 if alpha else 255))
+            if alpha:
+                out.paste(im, rect[:2])
+            else:
+                out.paste(im, rect[:2], im)
+                out = out.convert("RGB")
+            opts = {"dpi": (fit["dpi"], fit["dpi"])} if fit["dpi"] else {}
+            out.save(dst, "PNG", **opts) if fmt == "png" else out.save(dst, "JPEG", quality=95, **opts)
+            return (image_info(dst) or ())[:2] == (w, h)
+        except (OSError, ValueError, SyntaxError, MemoryError):
+            pass
+    if not IS_WINDOWS:
+        return False
+    env = dict(os.environ, IGK_SRC=str(Path(src).resolve()), IGK_DST=str(Path(dst).resolve()), IGK_FMT=fmt,
+               IGK_ALPHA="1" if alpha else "0", IGK_DPI=f"{fit['dpi'] or 0:g}",
+               IGK_RECT=",".join(str(n) for n in (w, h) + rect))
+    ps = shutil.which("powershell") or os.path.join(os.environ.get("SystemRoot", r"C:\Windows"),
+                                                    r"System32\WindowsPowerShell\v1.0\powershell.exe")
+    try:
+        script = base64.b64encode(_FIT_SCRIPT.encode("utf-16-le")).decode()
+        subprocess.run([ps, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", script],
+                       env=env, capture_output=True, stdin=subprocess.DEVNULL, timeout=300,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return (image_info(dst) or ())[:2] == (w, h)
+
+
+def fit_images(images, a):
+    """Every (bytes, mime) at the exact --fit size. Returns (images, True when all of them could be resized)."""
+    fit, out, done = a.fit_to, [], True
+    want = MIME_BY_EXT.get(Path(a.out).suffix.lower()) if a.out else None
+    GROK_WORKDIR.mkdir(parents=True, exist_ok=True)
+    for data, mime in images:
+        mime = sniff(data, mime or "image/png")
+        fmt = "jpeg" if (want or mime) == "image/jpeg" else "png"
+        base = GROK_WORKDIR / uuid.uuid4().hex
+        src, png, dst = (base.with_suffix(x) for x in (EXT_BY_MIME.get(mime, ".img"), ".src.png", ".fit." + fmt))
+        try:
+            src.write_bytes(data)
+            use = src
+            if mime not in ("image/png", "image/jpeg") and image_convert(src, png, "png"):
+                use = png
+            if image_fit(use, dst, fit, fmt):
+                sw, sh = image_info(use)[:2]
+                _, _, dw, dh = fit_rect(sw, sh, fit["w"], fit["h"], fit["mode"])
+                notes = [f"made at {sw}x{sh}"]
+                cut = 1 - fit["w"] * fit["h"] / (dw * dh)
+                if fit["mode"] == "crop" and cut >= 0.01:
+                    notes.append(f"{cut:.0%} cropped off")
+                if dw / sw > 1.05:
+                    notes.append(f"enlarged {dw / sw:.1f}x")
+                log(f"  exact size {fit['w']}x{fit['h']}: " + ", ".join(notes))
+                out.append((dst.read_bytes(), "image/" + fmt))
+            else:
+                done = False
+                log(f"  note: couldn't resize to {fit['w']}x{fit['h']}; kept the provider's size"
+                    + ("" if IS_WINDOWS else " (install Pillow: pip3 install pillow)"))
+                out.append((data, mime))
+        finally:
+            for f in (src, png, dst):
+                if f.exists():
+                    f.unlink()
+    return out, done
+
+
 def append_log(entry):
     try:
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
@@ -884,6 +1060,11 @@ def finish(a, cfg, spec, task, model, prompt, params, refs, images, usage, t0, e
     """Save images, print their paths, append the log entry."""
     if not images:
         die("the provider returned no image")
+    fit = getattr(a, "fit_to", None)
+    if fit:
+        images, fitted = fit_images(images, a)
+        if fitted:
+            params = dict(params, fit=f"{fit['w']}x{fit['h']}", fit_mode=fit["mode"], **({"dpi": fit["dpi"]} if fit["dpi"] else {}))
     paths = save_images(images, a.out, prompt, a.overwrite, cfg)
     secs = round(time.time() - t0, 1)
     log(f"  done in {secs}s, {len(paths)} image(s)")
@@ -1096,8 +1277,7 @@ def run_openai(a, cfg, spec, task):
             aspect = image_aspect(refs[0])
         params["size"] = openai_size(aspect, resolution) if aspect or not refs else "auto"
     elif a.aspect and spec.get("size_style") == "aspect":  # e.g. Recraft takes "16:9"
-        w, h = parse_aspect(a.aspect)
-        params["size"] = f"{w:g}:{h:g}"
+        params["size"] = request_aspect(a)
     elif a.aspect:
         params["size"] = openai_size(a.aspect, resolution or "1K")
     quality = a.quality or pref(cfg, spec, "quality", "quality" if official else None)
@@ -1165,8 +1345,7 @@ def run_gemini(a, cfg, spec, task):
     model = a.model or pref(cfg, spec, "model", "gemini_model")
     fmt = {"type": "image"}
     if a.aspect:
-        w, h = parse_aspect(a.aspect)
-        fmt["aspect_ratio"] = f"{w:g}:{h:g}"
+        fmt["aspect_ratio"] = request_aspect(a)
     resolution = a.resolution or pref(cfg, spec, "resolution")
     if resolution:
         fmt["image_size"] = resolution.upper()
@@ -1303,8 +1482,7 @@ def run_openrouter(a, cfg, spec, task):
     if a.n > 1:
         params["n"] = a.n
     if a.aspect:
-        w, h = parse_aspect(a.aspect)
-        params["aspect_ratio"] = f"{w:g}:{h:g}"
+        params["aspect_ratio"] = request_aspect(a)
     for name, val in (("resolution", (a.resolution or pref(cfg, spec, "resolution") or "").upper() or None),
                       ("quality", a.quality or pref(cfg, spec, "quality")),
                       ("output_format", a.format or pref(cfg, spec, "format"))):
@@ -2583,6 +2761,7 @@ LIMIT_HINT = "Paid images are paused until next month; subscriptions still work.
 
 def run_provider(a, cfg):
     spec = all_providers(cfg)[a.cmd]
+    prepare_fit(a, cfg)
     try:
         if not a.dry_run:
             check_limits(cfg, spec)
@@ -2602,6 +2781,7 @@ def run_task(a, cfg):
     provs = all_providers(cfg)
     if task == "edit" and not a.image:
         die("edit needs at least one reference image: -i image.png")
+    prepare_fit(a, cfg)
     first = a.provider or preset.get("provider")
     candidates = []
     for name in [first] + list(cfg.get("order") or []):
@@ -3070,6 +3250,10 @@ def add_gen_args(p, task=False):
     p.add_argument("--aspect", help="aspect ratio, e.g. 1:1 3:2 16:9 9:16")
     p.add_argument("--resolution", help="1K | 2K | 4K")
     p.add_argument("--size", help="exact WIDTHxHEIGHT or auto (OpenAI-style providers)")
+    p.add_argument("--fit", metavar="SIZE", help="exact final size with any provider: 2790x2460, 9.3x8.2in (cm, mm) or a "
+                                                 "saved size's name. The image is made in the closest shape, then cropped and resized")
+    p.add_argument("--fit-mode", choices=["crop", "pad"], help="with --fit: crop to fill (default), or pad to keep the whole image")
+    p.add_argument("--dpi", type=float, help="with --fit: print resolution (default 300 for in, cm, mm)")
     p.add_argument("--quality", help="low | medium | high | auto (OpenAI)")
     p.add_argument("--background", help="transparent | opaque | auto (OpenAI)")
     p.add_argument("--format", help="png | jpeg | webp")

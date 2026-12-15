@@ -211,6 +211,93 @@ class PortableTests(unittest.TestCase):
             self.assertFalse((work / "escape.txt").exists())
 
 
+class FitTests(unittest.TestCase):
+    """--fit: exact sizes whatever the provider makes."""
+
+    def test_sizes_units_and_saved_names(self):
+        f = igk.fit_spec("2790x2460", {})
+        self.assertEqual((f["w"], f["h"], f["mode"], f["dpi"]), (2790, 2460, "crop", None))
+        f = igk.fit_spec("9.3x8.2in", {})
+        self.assertEqual((f["w"], f["h"], f["dpi"]), (2790, 2460, 300))
+        self.assertEqual(igk.fit_spec("25.4x50.8 mm", {}, dpi=100)["h"], 200)
+        cfg = {"custom_sizes": [{"name": "20 oz Tumbler", "w": 9.3, "h": 8.2, "unit": "in", "dpi": 200, "mode": "pad"}]}
+        f = igk.fit_spec("20 OZ tumbler", cfg)
+        self.assertEqual((f["w"], f["h"], f["mode"], f["dpi"]), (1860, 1640, "pad", 200))
+        for bad in ("big", "0x10", "90000x90000", "15000x15000"):
+            with self.assertRaises(SystemExit):
+                stderr_capture(lambda: igk.fit_spec(bad, cfg))
+
+    def test_asks_for_the_closest_shape(self):
+        a = args(fit="2790x2460", size="1x1")
+        igk.prepare_fit(a, {})
+        self.assertEqual((a.aspect, a.size, igk.request_aspect(a)), ("93:82", None, "5:4"))
+        a = args(fit="4000x500")
+        igk.prepare_fit(a, {})
+        self.assertEqual(a.aspect, "3:1")  # past what OpenAI takes: ask for the widest, crop the rest
+        a = args(aspect="16:9")
+        igk.prepare_fit(a, {})
+        self.assertEqual(igk.request_aspect(a), "16:9")
+
+    def test_rect(self):
+        self.assertEqual(igk.fit_rect(200, 100, 100, 100, "crop"), (-50, 0, 200, 100))
+        self.assertEqual(igk.fit_rect(200, 100, 100, 100, "pad"), (0, 25, 100, 50))
+
+    def test_exact_output(self):
+        if not (igk.IS_WINDOWS or igk._pil()):
+            self.skipTest("needs Windows or Pillow")
+        for mode, out in (("crop", "x.png"), ("pad", "x.jpg")):
+            a = args(fit="90x40", fit_mode=mode, dpi=300, out=out)
+            igk.prepare_fit(a, {})
+            images, done = igk.fit_images([(PNG, "image/png")], a)
+            self.assertTrue(done)
+            path = Path(HOME) / ("fit-" + out)
+            path.write_bytes(images[0][0])
+            self.assertEqual(igk.image_info(path)[:2], (90, 40))
+
+
+class FolderTests(unittest.TestCase):
+    """Gallery folders: names and which images are in them; files never move."""
+
+    def setUp(self):
+        import imagegenkit_app
+        self.app = imagegenkit_app
+        self.app.FOLDERS_FILE = Path(HOME) / "folders-test.json"
+        self.app.FOLDERS_FILE.unlink(missing_ok=True)
+        self.images = [str(Path(HOME) / f"folder-{i}.png") for i in range(2)]
+        known = {os.path.normcase(os.path.abspath(p)) for p in self.images}
+        real = self.app.allowed_files
+        self.app.allowed_files = lambda: known
+        self.addCleanup(setattr, self.app, "allowed_files", real)
+
+    def test_create_move_rename_delete(self):
+        do = self.app.change_folders
+        fid = do({"action": "create", "name": " Tumblers "})["folders"][0]["id"]
+        data = do({"action": "move", "folder": fid, "paths": self.images})
+        self.assertEqual(data["items"], {p: fid for p in self.images})
+        data = do({"action": "move", "folder": "", "paths": self.images[:1]})
+        self.assertEqual(list(data["items"]), self.images[1:])
+        self.assertEqual(do({"action": "rename", "folder": fid, "name": "Mugs"})["folders"][0]["name"], "Mugs")
+        self.assertEqual(self.app.read_folders()["folders"][0]["name"], "Mugs")  # survives a restart
+        self.assertEqual(do({"action": "delete", "folder": fid}), {"folders": [], "items": {}})
+
+    def test_refuses_bad_requests(self):
+        do = self.app.change_folders
+        do({"action": "create", "name": "Mugs"})
+        for bad in ({"action": "create", "name": "mugs"}, {"action": "create", "name": " "},
+                    {"action": "move", "folder": "nope", "paths": self.images},
+                    {"action": "rename", "folder": "nope", "name": "x"}):
+            with self.assertRaises(self.app.ApiFailure):
+                do(bad)
+        fid = self.app.read_folders()["folders"][0]["id"]
+        self.assertEqual(do({"action": "move", "folder": fid, "paths": ["C:/secret.txt"]})["items"], {})
+
+    def test_damaged_file_is_kept(self):
+        self.app.FOLDERS_FILE.write_text("{nope", encoding="utf-8")
+        with self.assertRaises(self.app.ApiFailure):
+            self.app.change_folders({"action": "create", "name": "Mugs"})
+        self.assertEqual(self.app.FOLDERS_FILE.read_text(encoding="utf-8"), "{nope")
+
+
 class AppServerTests(unittest.TestCase):
     """The Windows app's local server: token and Host checks, and what it lets the page read."""
 

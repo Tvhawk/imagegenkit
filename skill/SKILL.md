@@ -20,6 +20,7 @@ imagegenkit transparent "PROMPT" -o out.png    # transparent PNG: logo, sticker,
 ```
 
 Common options: `--aspect 16:9`, `-n 2`, `-i ref.png`, `-f prompt.txt`, `--dry-run`. Run `imagegenkit <task> -h` for more.
+Exact sizes (print, tumblers, mugs, canvases): `--fit 2790x2460`, `--fit 9.3x8.2in --dpi 300`, or a size the user saved by name in the app (`--fit "20 oz tumbler"`; list them with `imagegenkit config get custom_sizes`). It works with every provider: the image is made in the closest shape, then cropped and resized. `--fit-mode pad` keeps the whole image and adds borders.
 Only if the user asks for a specific provider: `imagegenkit openai|grok|codex|xai|gemini|local|<other> "PROMPT"` or `imagegenkit draft -p openai ...`.
 
 **On this Mac / On this PC (`local`):** free open models that run on the user's computer (no key, nothing leaves it, slower: about a minute per image; on Windows it uses the graphics card through Vulkan). Use it when the user asks for local, private or free images. `imagegenkit local-models list` shows what's downloaded; `-m <id>` picks one (`z-image-turbo` for photos, `flux2-klein-4b` also edits with `-i`). Ask before downloading a model (`imagegenkit local-models add <id>`): they are several GB.

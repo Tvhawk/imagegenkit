@@ -4,7 +4,7 @@
 const T = window.IGK_TOKEN;
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
-const S = { state: null, log: [], view: "overview", tab: "providers", metric: "images", gen: null, local: null, openProv: null };
+const S = { state: null, log: [], view: "overview", tab: "providers", metric: "images", gen: null, local: null, openProv: null, folder: "", picked: new Set(), drag: null };
 const COLORS = ["#4a7bdc", "#e0703f", "#4caf7a", "#d9689a", "#8a6cdc", "#d4a72c", "#3fa7b5", "#9a8f84", "#c95353", "#6a8f3a"];
 const FIXED = { openai: "#4a7bdc", grok: "#e0703f", gemini: "#4caf7a", openrouter: "#d9689a", codex: "#3fa7b5", local: "#8a6cdc", xai: "#c95353" };
 
@@ -68,9 +68,9 @@ function provColor(name) {
   const names = [...new Set(S.log.map((e) => e.provider))].sort();
   return COLORS[(names.indexOf(name) + 3) % COLORS.length];
 }
-function filtered() {
+function filtered(allDates = false) {
   const prov = $("#f-provider").value, days = +$("#f-range").value, q = $("#f-search").value.trim().toLowerCase();
-  const since = days ? Date.now() - days * 864e5 : 0;
+  const since = days && !allDates ? Date.now() - days * 864e5 : 0;
   return S.log.filter((e) => (!prov || e.provider === prov) && (!since || new Date(e.ts).getTime() >= since) &&
     (!q || (e.prompt || "").toLowerCase().includes(q) || (e.model || "").toLowerCase().includes(q)));
 }
@@ -109,6 +109,7 @@ function setView(v) {
   $("#view-title").textContent = { overview: "Overview", gallery: "Gallery", history: "History", settings: "Settings" }[v];
   $("#filters").classList.toggle("hidden", v === "settings");
   $("#f-search").classList.toggle("hidden", v === "overview");
+  $("#f-range").classList.remove("hidden");  // the gallery hides it inside a folder
   render();
 }
 
@@ -249,19 +250,106 @@ function bindEmpty(el) {
 }
 
 // ---------- gallery & history ----------
+// Folders live in the app only (image path -> folder id); files on disk don't move.
+const folders = () => S.state.folders || { folders: [], items: {} };
+const folderOf = (p) => folders().items[p] || "";
+async function changeFolders(body, msg) {
+  try { S.state.folders = await api("/api/folders", body); } catch (err) { toast(err.message, true); return false; }
+  if (msg) toast(msg);
+  if (S.view === "gallery") render();
+  return true;
+}
+function askFolderName(title, value, then) {
+  const m = modal(`<div class="modal-head"><h2>${esc(title)}</h2><button class="btn icon x" data-close>${icon.x}</button></div>
+    <div class="modal-body"><input type="text" id="fo-name" maxlength="60" value="${esc(value)}" placeholder="e.g. Tumblers" aria-label="Folder name"></div>
+    <div class="modal-foot"><button class="btn" data-close>Cancel</button><button class="btn primary" id="fo-ok">Save</button></div>`);
+  m.el.classList.add("small-modal");
+  const input = $("#fo-name", m.el), ok = async () => { if (await then(input.value)) m.close(); };
+  $("#fo-ok", m.el).onclick = ok;
+  input.onkeydown = (ev) => { if (ev.key === "Enter") ok(); };
+  input.focus(); input.select();
+}
+function newFolder(paths = []) {
+  askFolderName("New folder", "", (name) => changeFolders({ action: "create", name, paths }, paths.length ? `Moved ${paths.length} to ${name.trim()}` : ""));
+}
+function folderOptions(cur) {
+  return `<option value="">No folder</option>${folders().folders.map((f) => `<option value="${esc(f.id)}" ${f.id === cur ? "selected" : ""}>${esc(f.name)}</option>`).join("")}<option value="+">New folder…</option>`;
+}
+
 function renderGallery() {
-  const el = $("#view-gallery"), list = filtered().filter((e) => (e.outputs || []).length);
-  const count = list.reduce((a, e) => a + e.outputs.length, 0);
-  $("#view-sub").textContent = `${count} image${count === 1 ? "" : "s"}`;
-  if (!list.length) { el.innerHTML = S.log.length ? '<div class="empty">No images match.</div>' : emptyState(); bindEmpty(el); return; }
+  const el = $("#view-gallery"), fs = folders().folders;
+  if (S.folder && S.folder !== "none" && !fs.some((f) => f.id === S.folder)) S.folder = "";
+  const inFolder = S.folder && S.folder !== "none";
+  $("#f-range").classList.toggle("hidden", !!inFolder);  // a folder shows everything in it, whatever its age
+  const shots = filtered(inFolder).flatMap((e) => (e.outputs || []).map((p, i) => ({ e, i, p })))
+    .filter((s) => !S.folder || (inFolder ? folderOf(s.p) === S.folder : !folderOf(s.p)));
+  $("#view-sub").textContent = `${shots.length} image${shots.length === 1 ? "" : "s"}`;
+  if (!S.log.length) { el.innerHTML = emptyState(); bindEmpty(el); return; }
+  const counts = {}, seen = new Set();
+  for (const e of S.log) for (const p of e.outputs || []) if (!seen.has(p)) { seen.add(p); counts[folderOf(p)] = (counts[folderOf(p)] || 0) + 1; }
+  const sel = S.picked = new Set([...(S.picked || [])].filter((p) => shots.some((s) => s.p === p)));
+  const chip = (id, label, n) => `<button class="folder ${S.folder === id ? "on" : ""}" data-f="${esc(id)}">${id && id !== "none" ? icon.folder : ""}<span>${esc(label)}</span>${n === undefined ? "" : `<small>${n}</small>`}</button>`;
   const days = {};
-  for (const e of list) (days[dayKey(new Date(e.ts))] ||= []).push(e);
-  el.innerHTML = Object.entries(days).map(([k, es]) => `<div class="day"><h3>${dayLabel(k)}<small>${es.reduce((a, e) => a + e.outputs.length, 0)}</small></h3>
-    <div class="thumbs">${es.flatMap((e) => e.outputs.map((_, i) => {
+  for (const s of shots) (days[dayKey(new Date(s.e.ts))] ||= []).push(s);
+  el.innerHTML = `<div class="folders">${chip("", "All images")}${fs.length ? chip("none", "No folder") : ""}${fs.map((f) => chip(f.id, f.name, counts[f.id] || 0)).join("")}
+      <button class="folder add" id="fo-new">+ New folder</button>
+      ${inFolder ? `<span class="grow"></span><button class="btn small" id="fo-ren">${icon.pencil}Rename</button><button class="btn small" id="fo-del">${icon.x}Delete folder</button>` : ""}</div>
+    <div class="pick-bar hidden" id="pick-bar"><b id="pick-n"></b><button class="btn small" id="pick-all">Select all</button><span class="grow"></span>
+      <label class="muted small">Move to <select id="pick-to"><option value="" disabled selected>Choose a folder…</option>${fs.map((f) => `<option value="${esc(f.id)}">${esc(f.name)}</option>`).join("")}<option value="-">No folder</option><option value="+">New folder…</option></select></label>
+      <button class="btn small" id="pick-clear">Cancel</button></div>
+    ${shots.length ? Object.entries(days).map(([k, list]) => `<div class="day"><h3>${dayLabel(k)}<small>${list.length}</small></h3>
+    <div class="thumbs">${list.map(({ e, i, p }) => {
       const t = thumbFor(e, i);
-      return `<div class="thumb ${e.params?.background === "transparent" ? "checker" : ""}" data-id="${e._id}" data-i="${i}" title="${esc(e.prompt)}">${t ? `<img loading="lazy" src="${fileUrl(t)}" alt="">` : '<div class="gone">file deleted</div>'}<span class="badge">${esc(provLabel(e.provider))}</span></div>`;
-    })).join("")}</div></div>`).join("");
-  $$(".thumb", el).forEach((t) => t.onclick = () => openDetail(+t.dataset.id, +t.dataset.i));
+      return `<div class="thumb ${e.params?.background === "transparent" ? "checker" : ""} ${sel.has(p) ? "picked" : ""}" draggable="true" data-id="${e._id}" data-i="${i}" data-p="${esc(p)}" title="${esc(e.prompt)}">${t ? `<img loading="lazy" src="${fileUrl(t)}" alt="" draggable="false">` : '<div class="gone">file deleted</div>'}<button class="pick" role="checkbox" aria-checked="${sel.has(p)}" title="Select" aria-label="Select image"></button><span class="badge">${esc(provLabel(e.provider))}</span></div>`;
+    }).join("")}</div></div>`).join("") : `<div class="empty">${inFolder && !counts[S.folder] ? "This folder is empty. Drag images onto it, or select images and choose Move to." : "No images match."}</div>`}`;
+
+  const bar = () => {
+    $("#pick-bar", el).classList.toggle("hidden", !sel.size);
+    el.classList.toggle("picking", sel.size > 0);
+    $("#pick-n", el).textContent = `${sel.size} selected`;
+  };
+  const pick = (t, on) => {
+    const p = t.dataset.p;
+    on ? sel.add(p) : sel.delete(p);
+    $$(".thumb", el).filter((x) => x.dataset.p === p).forEach((x) => { x.classList.toggle("picked", on); $(".pick", x).setAttribute("aria-checked", on); });
+    bar();
+  };
+  const move = (paths, id) => {
+    if (id === "+") { newFolder(paths); return; }
+    const f = fs.find((x) => x.id === id);
+    S.picked = new Set();
+    changeFolders({ action: "move", folder: f ? id : "", paths }, f ? `Moved ${paths.length} to ${f.name}` : `Took ${paths.length} out of the folder`);
+  };
+  $$(".thumb", el).forEach((t) => {
+    t.onclick = () => sel.size ? pick(t, !sel.has(t.dataset.p)) : openDetail(+t.dataset.id, +t.dataset.i);
+    $(".pick", t).onclick = (ev) => { ev.stopPropagation(); pick(t, !sel.has(t.dataset.p)); };
+    t.ondragstart = (ev) => { S.drag = sel.has(t.dataset.p) ? [...sel] : [t.dataset.p]; ev.dataTransfer.effectAllowed = "move"; ev.dataTransfer.setData("text/plain", String(S.drag.length)); };
+    t.ondragend = () => { S.drag = null; };
+  });
+  $$(".folder[data-f]", el).forEach((b) => {
+    const id = b.dataset.f;
+    b.onclick = () => { S.folder = id; S.picked = new Set(); renderGallery(); };
+    if (!id) return;
+    b.ondragover = (ev) => { if (S.drag) { ev.preventDefault(); b.classList.add("over"); } };
+    b.ondragleave = () => b.classList.remove("over");
+    b.ondrop = (ev) => { ev.preventDefault(); const paths = S.drag; S.drag = null; b.classList.remove("over"); if (paths) move(paths, id); };
+  });
+  $("#fo-new", el).onclick = () => newFolder();
+  if (inFolder) {
+    const f = fs.find((x) => x.id === S.folder);
+    $("#fo-ren", el).onclick = () => askFolderName("Rename folder", f.name, (name) => changeFolders({ action: "rename", folder: f.id, name }));
+    $("#fo-del", el).onclick = () => {
+      const m = modal(`<div class="modal-head"><h2>Delete “${esc(f.name)}”?</h2><button class="btn icon x" data-close>${icon.x}</button></div>
+        <div class="modal-body">Only the folder goes away. Its images stay in the Gallery under All images.</div>
+        <div class="modal-foot"><button class="btn" data-close>Cancel</button><button class="btn primary" id="fo-yes">Delete folder</button></div>`);
+      m.el.classList.add("small-modal");
+      $("#fo-yes", m.el).onclick = async () => { if (await changeFolders({ action: "delete", folder: f.id }, `Deleted ${f.name}`)) m.close(); };
+    };
+  }
+  $("#pick-all", el).onclick = () => { $$(".thumb", el).forEach((t) => { if (!sel.has(t.dataset.p)) pick(t, true); }); };
+  $("#pick-clear", el).onclick = () => { S.picked = new Set(); renderGallery(); };
+  $("#pick-to", el).onchange = (ev) => { const v = ev.target.value; ev.target.value = ""; move([...sel], v === "-" ? "" : v); };
+  bar();
 }
 
 function renderHistory() {
@@ -314,6 +402,7 @@ function openDetail(id, i) {
           <dt>Time</dt><dd>${e.seconds ? e.seconds + " s" : "—"}</dd><dt>Made by</dt><dd>${esc(e.caller?.agent || "—")}</dd>
           <dt>Project</dt><dd>${esc(e.cwd || "—")}</dd>${params ? `<dt>Settings</dt><dd class="small">${esc(params)}</dd>` : ""}
           ${(e.refs || []).length ? `<dt>References</dt><dd>${e.refs.map((r) => `<img src="${fileUrl(r)}" style="width:48px;height:48px;object-fit:cover;border-radius:6px;margin-right:4px" alt="">`).join("")}</dd>` : ""}
+          ${out ? `<dt>Folder</dt><dd><select id="d-folder" aria-label="Folder">${folderOptions(folderOf(out))}</select></dd>` : ""}
           <dt>File</dt><dd class="mono small">${esc(out || "")}</dd>
         </dl></div>
     </div></div>
@@ -324,11 +413,11 @@ function openDetail(id, i) {
       if (a === "reveal") await api("/api/reveal", { path: out });
       if (a === "copy") { await navigator.clipboard.writeText(e.prompt || ""); toast("Prompt copied"); }
       if (a === "ref") { m.close(); openGenerate({ refs: [out] }); }
-      if (a === "reqedit") { m.close(); openGenerate({ prompt: e.prompt || "", aspect: e.params?.aspect || "", editSrc: out }); }
+      if (a === "reqedit") { m.close(); openGenerate({ prompt: e.prompt || "", aspect: e.params?.aspect || "", fit: fitFromParams(e.params), editSrc: out }); }
       if (a === "edit" || a === "again") {
         m.close();
         const target = e.task || e.provider;
-        const g = { prompt: e.prompt, target, refs: (e.refs || []).filter(Boolean), aspect: e.params?.aspect || "" };
+        const g = { prompt: e.prompt, target, refs: (e.refs || []).filter(Boolean), aspect: e.params?.aspect || "", fit: fitFromParams(e.params) };
         openGenerate(g, a === "again");
       }
     } catch (err) { toast(err.message, true); }
@@ -337,6 +426,22 @@ function openDetail(id, i) {
   $$("[data-j]", m.el).forEach((b) => b.onclick = () => { m.close(); openDetail(id, +b.dataset.j); });
   const z = $(".zoom", m.el);
   if (z) zoomable(z);
+  const fsel = $("#d-folder", m.el);
+  if (fsel) fsel.onchange = async () => {
+    const id = fsel.value;
+    if (id === "+") {
+      fsel.value = folderOf(out);
+      askFolderName("New folder", "", async (name) => {
+        const ok = await changeFolders({ action: "create", name, paths: [out] }, `Moved to ${name.trim()}`);
+        if (ok) fsel.innerHTML = folderOptions(folderOf(out));
+        return ok;
+      });
+      return;
+    }
+    const name = fsel.selectedOptions[0].textContent;
+    await changeFolders({ action: "move", folder: id, paths: [out] }, id ? `Moved to ${name}` : "Taken out of the folder");
+    fsel.value = folderOf(out);
+  };
 }
 
 // Full-window viewer over whatever is open: zoom like the detail view, arrows/keys step through `paths`.
@@ -434,6 +539,26 @@ function aspectBox(a) {  // the little frame next to Aspect, drawn in the chosen
   const s = 18 / Math.max(w, h);
   return `<span class="aspect-box ${a ? "" : "auto"}" style="width:${Math.round(w * s)}px;height:${Math.round(h * s)}px"></span>`;
 }
+// Custom sizes: {name, w, h, unit: px|in|cm|mm, dpi, mode: crop|pad}. The command makes the exact pixels (--fit).
+const PER_INCH = { in: 1, cm: 2.54, mm: 25.4 };
+const PRINT_SIZES = [[8, 10], [11, 14], [16, 20], [24, 36]].map(([w, h]) => ({ name: `Print ${w} × ${h} in`, w, h, unit: "in", dpi: 300, mode: "crop" }));
+function sizePx(z) {
+  const k = z.unit === "px" ? 1 : (+z.dpi || 300) / PER_INCH[z.unit];
+  return [Math.round(z.w * k), Math.round(z.h * k)];
+}
+function sizeProblem(z) {
+  if (!(z.w > 0) || !(z.h > 0)) return "Enter a width and height.";
+  if (z.unit !== "px" && !(z.dpi >= 1 && z.dpi <= 2400)) return "DPI must be between 1 and 2400.";
+  const [w, h] = sizePx(z);
+  if (Math.min(w, h) < 16) return "That's too small.";
+  if (Math.max(w, h) > 20000 || w * h > 15e7) return "That's too big (20,000 px per side, 150 megapixels at most). Try a lower DPI.";
+  return "";
+}
+function fitFromParams(p) {  // the exact size an earlier image was made at
+  const m = /^(\d+)x(\d+)$/.exec(p?.fit || "");
+  return m ? { name: "", w: +m[1], h: +m[2], unit: "px", dpi: p.dpi || "", mode: p.fit_mode || "crop" } : null;
+}
+
 function openGenerate(init = {}, autoRun = false) {
   const st = S.state;
   const ready = st.providers.filter((p) => p.ready);
@@ -442,7 +567,7 @@ function openGenerate(init = {}, autoRun = false) {
   if (st.task_info[want]) want = st.tasks[want]?.provider || "";
   const first = ready.find((p) => p.name === want) || ready.find((p) => p.name === st.config.generate_provider)
     || ready.find((p) => p.name === st.tasks.draft?.provider) || ready[0];
-  const g = S.gen = { prompt: "", refs: [], aspect: "", n: 1, quality: "", resolution: "", background: "", more: false, ...init,
+  const g = S.gen = { prompt: "", refs: [], aspect: "", n: 1, quality: "", resolution: "", background: "", more: false, fit: null, ...init,
     provider: first ? first.name : "", job: null };
   if (!init.resolution && first) g.resolution = first.defaults.resolution || "";
   const m = modal(`
@@ -455,8 +580,9 @@ function openGenerate(init = {}, autoRun = false) {
       </div>
       ${ready.length ? `<div class="gen-grid">
         <label>Provider</label><div class="chips" id="g-prov">${ready.map((p) => `<button type="button" class="chip-btn ${p.name === g.provider ? "on" : ""}" data-p="${esc(p.name)}"><i class="dot" style="background:${provColor(p.name)}"></i>${esc(p.label)}</button>`).join("")}</div>
-        <label>Aspect</label><div class="row"><select id="g-aspect">${ASPECTS.map((a) => `<option value="${a}">${a || "Auto"}</option>`).join("")}</select><span id="g-abox">${aspectBox(g.aspect)}</span></div>
-        <label>Size</label><div id="g-size-wrap"></div>
+        <label>Shape / size</label><div class="row"><select id="g-aspect"></select><span id="g-abox"></span></div>
+        <div class="size-edit hidden" id="g-custom"></div>
+        <label>Resolution</label><div id="g-size-wrap"></div>
         <label>Images</label>${segHtml("g-n", [[1, "1"], [2, "2"], [3, "3"], [4, "4"]], g.n)}
         <div class="gen-more hidden" id="g-more">
           <label>Quality</label>${segHtml("g-quality", [["", "Default"], ["low", "Low"], ["medium", "Medium"], ["high", "High"]], g.quality)}
@@ -507,9 +633,68 @@ function openGenerate(init = {}, autoRun = false) {
     drawSize(); summary();
   });
   const aspectSel = $("#g-aspect", el);
+  const saved = () => S.state.config.custom_sizes || [];
+  const drawBox = () => {
+    const px = g.fit && !sizeProblem(g.fit) ? sizePx(g.fit) : null;
+    $("#g-abox", el).innerHTML = aspectBox(px ? px.join(":") : g.fit ? "" : g.aspect);
+  };
+  const drawAspect = () => {
+    const at = g.fit ? saved().findIndex((z) => z.name === g.fit.name) : -1;
+    const item = (z, i, k) => `<option value="${k}${i}">${esc(z.name)}</option>`;
+    aspectSel.innerHTML = `<optgroup label="Shape">${ASPECTS.map((a) => `<option value="${a}">${a || "Auto"}</option>`).join("")}</optgroup>
+      <optgroup label="Exact size"><option value="custom">Custom size…</option>${PRINT_SIZES.map((z, i) => item(z, i, "p")).join("")}</optgroup>
+      ${saved().length ? `<optgroup label="My sizes">${saved().map((z, i) => item(z, i, "s")).join("")}</optgroup>` : ""}`;
+    const print = g.fit ? PRINT_SIZES.findIndex((z) => z.name === g.fit.name) : -1;
+    aspectSel.value = g.fit ? (at >= 0 ? "s" + at : print >= 0 ? "p" + print : "custom") : ASPECTS.includes(g.aspect) ? g.aspect : "";
+    drawBox(); drawCustom();
+  };
+  const drawCustom = () => {
+    const box = $("#g-custom", el), z = g.fit;
+    box.classList.toggle("hidden", !z);
+    if (!z) { box.innerHTML = ""; return; }
+    const mine = saved().some((x) => x.name === z.name);
+    box.innerHTML = `<div class="row"><input type="number" id="z-w" min="0" step="any" value="${esc(z.w)}" placeholder="Width" aria-label="Width"><span class="muted">×</span>
+        <input type="number" id="z-h" min="0" step="any" value="${esc(z.h)}" placeholder="Height" aria-label="Height">
+        <select id="z-unit" aria-label="Unit">${["px", "in", "cm", "mm"].map((u) => `<option ${u === z.unit ? "selected" : ""}>${u}</option>`).join("")}</select>
+        <label class="muted small" id="z-dpi-wrap">DPI <input type="number" id="z-dpi" min="1" max="2400" value="${esc(z.dpi || "")}" placeholder="300"></label></div>
+      <div class="row">${segHtml("z-mode", [["crop", "Crop to fill"], ["pad", "Keep whole image"]], z.mode)}</div>
+      <div class="muted small" id="z-info"></div>
+      <div class="row"><input type="text" id="z-name" maxlength="60" value="${esc(mine ? z.name : "")}" placeholder="Name it to save, e.g. 20 oz tumbler" aria-label="Size name">
+        <button type="button" class="btn small" id="z-save">Save size</button>${mine ? '<button type="button" class="btn small" id="z-del">Delete</button>' : ""}</div>`;
+    const info = () => {
+      const bad = sizeProblem(z), px = bad ? [] : sizePx(z), r = px[0] / px[1];
+      $("#z-dpi-wrap", box).classList.toggle("hidden", z.unit === "px");
+      $("#z-info", box).textContent = bad || `${px[0]} × ${px[1]} pixels. Made in the closest shape the provider offers, then resized. `
+        + (z.mode === "pad" ? "Borders fill any leftover space." : "Edges may be cut off, so keep text away from them.")
+        + (r > 3 || r < 1 / 3 ? " This is a very long shape: expect a lot to be cropped or padded." : "");
+      drawBox();
+    };
+    for (const k of ["w", "h", "dpi"]) $("#z-" + k, box).oninput = (ev) => { z[k] = ev.target.value === "" ? "" : +ev.target.value; info(); };
+    $("#z-unit", box).onchange = (ev) => { z.unit = ev.target.value; if (z.unit !== "px" && !z.dpi) { z.dpi = 300; $("#z-dpi", box).value = 300; } info(); };
+    $$("#z-mode button", box).forEach((b) => b.onclick = () => { z.mode = b.dataset.v; $$("#z-mode button", box).forEach((x) => x.classList.toggle("on", x === b)); info(); });
+    const store = async (list, msg, name) => {
+      try { S.state = await api("/api/config", list.length ? { set: { custom_sizes: list } } : { unset: ["custom_sizes"] }); } catch (err) { toast(err.message, true); return; }
+      z.name = name; drawAspect(); toast(msg);
+    };
+    $("#z-save", box).onclick = () => {
+      const name = $("#z-name", box).value.trim(), bad = sizeProblem(z) || (name ? "" : "Give the size a name.");
+      if (bad) { toast(bad, true); return; }
+      const list = saved().map((x) => ({ ...x })), same = list.findIndex((x) => x.name.toLowerCase() === name.toLowerCase());
+      const size = { name, w: z.w, h: z.h, unit: z.unit, dpi: z.dpi || null, mode: z.mode };
+      if (same >= 0) list[same] = size; else list.push(size);
+      store(list, same >= 0 ? `Updated ${name}` : `Saved ${name}`, name);
+    };
+    if (mine) $("#z-del", box).onclick = () => store(saved().filter((x) => x.name !== z.name), `Deleted ${z.name}`, "");
+    info();
+  };
   if (aspectSel) {
-    aspectSel.value = ASPECTS.includes(g.aspect) ? g.aspect : "";
-    aspectSel.onchange = () => { g.aspect = aspectSel.value; $("#g-abox", el).innerHTML = aspectBox(g.aspect); };
+    aspectSel.onchange = () => {
+      const v = aspectSel.value, pick = /^s\d+$/.test(v) ? saved()[+v.slice(1)] : /^p\d+$/.test(v) ? PRINT_SIZES[+v.slice(1)] : null;
+      g.fit = pick ? { ...pick } : v === "custom" ? { ...(g.fit || { w: "", h: "", unit: "px", dpi: "", mode: "crop" }), name: "" } : null;
+      g.aspect = g.fit ? "" : v;
+      drawBox(); drawCustom();
+    };
+    drawAspect();
   }
   bindSeg("g-n", "n");
   bindSeg("g-quality", "quality", summary);
@@ -594,6 +779,11 @@ function openGenerate(init = {}, autoRun = false) {
     if (!g.provider) return;
     const body = { prompt: $("#g-prompt", el).value, target: g.provider, refs: g.refs, aspect: g.aspect, n: g.n,
       quality: g.quality, resolution: g.resolution, background: g.background, ...(over || {}) };
+    if (g.fit) {
+      const bad = sizeProblem(g.fit);
+      if (bad) { toast(bad, true); return; }
+      Object.assign(body, { aspect: "", fit: sizePx(g.fit).join("x"), fit_mode: g.fit.mode, dpi: g.fit.dpi || "" });
+    }
     g.runLabel = (st.providers.find((p) => p.name === body.target) || {}).label || "";
     if (!body.prompt.trim()) { toast("Describe the image first.", true); return; }
     if (over) $("#g-edit", el).classList.add("hidden");
@@ -632,6 +822,8 @@ function openGenerate(init = {}, autoRun = false) {
       <button class="btn small icon" title="Open" data-o="${i}">${icon.open}</button><button class="btn small icon" title="Show in folder" data-r="${i}">${icon.folder}</button>
       <button class="btn small icon" title="Copy image path" data-c="${i}">${icon.copy}</button><button class="btn small icon" title="Use as reference" data-u="${i}">${icon.ref}</button>
       ${editors().length ? `<button class="btn small" title="Describe a change to this image" data-e="${i}">${icon.pencil}Edit</button>` : ""}</div></div>`).join("");
+    const note = j.lines.filter((l) => /^exact size|couldn't resize/.test(l));
+    if (note.length) stage.insertAdjacentHTML("beforeend", `<div class="muted small size-note">${[...new Set(note)].map((l) => esc(l[0].toUpperCase() + l.slice(1))).join("<br>")}</div>`);
     $$("img[data-v]", stage).forEach((im) => im.onclick = () => lightbox(j.outputs, +im.dataset.v, editors().length ? openEdit : null));
     $$("[data-e]", stage).forEach((b) => b.onclick = () => openEdit(j.outputs[+b.dataset.e]));
     $$("[data-o]", stage).forEach((b) => b.onclick = () => api("/api/open", { path: j.outputs[+b.dataset.o] }).catch((e) => toast(e.message, true)));

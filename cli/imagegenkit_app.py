@@ -31,6 +31,8 @@ import imagegenkit as igk  # noqa: E402
 STATIC = HERE / "app"
 UPLOADS = igk.CONFIG_DIR / "uploads"
 INSTANCE = igk.CONFIG_DIR / "app.json"
+FOLDERS_FILE = igk.CONFIG_DIR / "folders.json"  # gallery folders: {"folders": [{id, name}], "items": {image path: id}}
+FOLDERS_LOCK = threading.Lock()
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".heic", ".heif", ".bmp"}
 IDLE_EXIT = 900  # without an app window to watch: seconds without any page request before the server quits
 WINDOW_GRACE = 20  # after the last app window process exits, give a reload or a new window this long
@@ -135,6 +137,59 @@ def is_allowed(path):
     return p in allowed_files()
 
 
+def read_folders(strict=False):
+    """Gallery folders. They only exist in the app: image files stay where they were saved."""
+    try:
+        data = json.loads(FOLDERS_FILE.read_text(encoding="utf-8"))
+        return {"folders": [{"id": str(f["id"]), "name": str(f["name"])} for f in data["folders"]],
+                "items": {str(k): str(v) for k, v in data["items"].items()}}
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        if strict:  # never write over a file that can't be read
+            raise ApiFailure(f"the folder list can't be read: {FOLDERS_FILE}")
+    return {"folders": [], "items": {}}
+
+
+def change_folders(b):
+    """One change: create, rename, delete, or move paths into a folder ("" takes them out). Returns the new state."""
+    action, fid = b.get("action"), str(b.get("folder") or "")
+    with FOLDERS_LOCK:
+        data = read_folders(strict=True)
+        folder = next((f for f in data["folders"] if f["id"] == fid), None)
+        if action in ("create", "rename"):
+            name = " ".join(str(b.get("name") or "").split())[:60]
+            if not name:
+                raise ApiFailure("Give the folder a name.")
+            if any(f["name"].lower() == name.lower() and f is not folder for f in data["folders"]):
+                raise ApiFailure(f"There's already a folder called {name}.")
+            if action == "create":
+                folder = {"id": uuid.uuid4().hex[:8], "name": name}
+                data["folders"].append(folder)
+                fid = folder["id"]
+            elif folder:
+                folder["name"] = name
+        if not folder and not (action == "move" and not fid):
+            raise ApiFailure("That folder doesn't exist anymore.")
+        if action == "delete":
+            data["folders"].remove(folder)
+            data["items"] = {p: f for p, f in data["items"].items() if f != fid}
+        elif action in ("create", "move"):
+            known = allowed_files()
+            for p in b.get("paths") or []:
+                if not fid:
+                    data["items"].pop(p, None)
+                elif os.path.normcase(os.path.abspath(p)) in known:
+                    data["items"][p] = fid
+        elif action != "rename":
+            raise ApiFailure("unknown action")
+        FOLDERS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = FOLDERS_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        tmp.replace(FOLDERS_FILE)
+    return data
+
+
 def provider_rows(cfg):
     rows = []
     cat = {e["id"]: e for e in igk.catalog_providers()}
@@ -197,6 +252,7 @@ def state():
         "version": igk.VERSION, "platform": sys.platform, "device": igk.DEVICE, "key_store": igk.KEY_STORE,
         "homepage": igk.HOMEPAGE, "providers": provider_rows(cfg),
         "order": cfg.get("order") or [], "tasks": cfg.get("tasks") or {}, "task_info": igk.TASKS,
+        "folders": read_folders(),
         "output_dir": str(Path(str(cfg.get("output_dir") or igk.DEFAULTS["output_dir"])).expanduser()),
         "config": {k: v for k, v in cfg.items() if not k.startswith("_")}, "user_config": user,
         "usage": {"month": time.strftime("%Y-%m"), "cost": round(cost, 4), "images": images, "runs": runs},
@@ -296,7 +352,8 @@ def generate_args(b):
         raise ApiFailure("Write a prompt first.")
     args = [target, prompt]
     for key, flag in (("aspect", "--aspect"), ("resolution", "--resolution"), ("quality", "--quality"),
-                      ("background", "--background"), ("format", "--format"), ("model", "-m"), ("size", "--size")):
+                      ("background", "--background"), ("format", "--format"), ("model", "-m"), ("size", "--size"),
+                      ("fit", "--fit"), ("fit_mode", "--fit-mode"), ("dpi", "--dpi")):
         v = b.get(key)
         if v not in (None, "", "auto" if key in ("aspect",) else None):
             args += [flag, str(v)]
@@ -574,6 +631,8 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/config":
                 apply_config(b)
                 return self.send_json(state())
+            if path == "/api/folders":
+                return self.send_json(change_folders(b))
             if path == "/api/provider":
                 if b.get("action") == "add":
                     args = ["provider", "add", b.get("name", ""), "--base-url", b.get("base_url", ""), "--model", b.get("model", "")]
