@@ -440,7 +440,8 @@ function openGenerate(init = {}, autoRun = false) {
   // A task from the log ("draft", "edit"...) means the provider that handles it now.
   let want = init.provider || init.target || "";
   if (st.task_info[want]) want = st.tasks[want]?.provider || "";
-  const first = ready.find((p) => p.name === want) || ready.find((p) => p.name === st.tasks.draft?.provider) || ready[0];
+  const first = ready.find((p) => p.name === want) || ready.find((p) => p.name === st.config.generate_provider)
+    || ready.find((p) => p.name === st.tasks.draft?.provider) || ready[0];
   const g = S.gen = { prompt: "", refs: [], aspect: "", n: 1, quality: "", resolution: "", background: "", more: false, ...init,
     provider: first ? first.name : "", job: null };
   if (!init.resolution && first) g.resolution = first.defaults.resolution || "";
@@ -710,7 +711,12 @@ function settingsImages(body) {
   const st = S.state, provs = st.providers;
   const opt = (sel, list) => list.map(([v, l]) => `<option value="${esc(v)}" ${v === sel ? "selected" : ""}>${esc(l)}</option>`).join("");
   const plist = provs.map((p) => [p.name, p.label + (p.ready ? "" : " (not set up)")]);
+  const kind = (p) => p.type === "local" ? " · free" : ["codex-cli", "grok-build"].includes(p.type)
+    ? (/subscription/i.test(p.label) ? "" : " · subscription") : (p.needs_key ? " · paid per image" : "");
+  const gp = st.config.generate_provider || "";
   body.innerHTML = `<div class="grid">
+    <div class="card"><h2>Generate opens with</h2><p class="muted small" style="margin-top:-6px">The provider picked when you open Generate. You can still switch it there. Automatic uses the Draft provider below, or the first one that's ready.</p>
+      <div class="form-grid"><label>Default provider</label><select id="gen-default">${opt(gp, [["", "Automatic"], ...provs.map((p) => [p.name, p.label + kind(p) + (p.ready ? "" : " (not set up)")])])}</select></div></div>
     <div class="card"><h2>Use for</h2><p class="muted small" style="margin-top:-6px">Which provider makes each kind of image. If it isn't set up, the next one in the list below is used.</p>
       <div class="form-grid">${Object.entries(st.task_info).map(([t, d]) => `<label title="${esc(d)}">${t[0].toUpperCase() + t.slice(1)}<div class="small faint">${esc(d)}</div></label>
         <select data-task="${t}">${opt(st.tasks[t]?.provider, (t === "transparent" ? plist.filter(([n]) => provs.find((p) => p.name === n).transparent) : plist))}</select>`).join("")}</div></div>
@@ -728,6 +734,7 @@ function settingsImages(body) {
       </table></div>
   </div>`;
   const save = async (changes) => { try { S.state = await api("/api/config", changes); renderChrome(); settingsImages(body); toast("Saved"); } catch (err) { toast(err.message, true); } };
+  $("#gen-default", body).onchange = (ev) => save(ev.target.value ? { set: { generate_provider: ev.target.value } } : { unset: ["generate_provider"] });
   $$("[data-task]", body).forEach((s) => s.onchange = () => save({ set: { [`tasks.${s.dataset.task}.provider`]: s.value } }));
   const order = [...st.order];
   $$("[data-up]", body).forEach((b) => b.onclick = () => { const i = +b.dataset.up; [order[i - 1], order[i]] = [order[i], order[i - 1]]; save({ set: { order } }); });
