@@ -551,14 +551,36 @@ function openGenerate(init = {}, autoRun = false) {
     box.classList.remove("hidden");
     box.innerHTML = `<img src="${fileUrl(src)}" alt="" title="Click to view larger">
       <div class="edit-main"><div class="edit-title">${icon.pencil}<b>Request an edit</b><span class="muted small">to this image</span></div>
-        <textarea id="g-edit-text" placeholder="What should change? e.g. make the flag bigger, change the text to …"></textarea>
+        <textarea id="g-edit-text" placeholder="What should change? e.g. make the flag bigger, change the text to …, use the logo from the reference"></textarea>
+        <div class="gen-refs edit-refs" id="g-edit-refs"></div>
         <div class="row"><select id="g-edit-prov" title="Provider for the edit">${eds.map((p) => `<option value="${esc(p.name)}" ${p.name === pick ? "selected" : ""}>${esc(p.label)}</option>`).join("")}</select>
           <span class="grow"></span><button class="btn" id="g-edit-cancel">Cancel</button><button class="btn primary" id="g-edit-run">${icon.pencil}Apply edit</button></div></div>`;
     $("img", box).onclick = () => lightbox([src], 0);
+    // Extra reference images for the edit (a logo, a face, a style); the image being edited always goes first.
+    const extra = [];
+    const drawExtra = () => {
+      const r = $("#g-edit-refs", box);
+      r.innerHTML = extra.map((p, i) => `<div class="ref"><img src="${fileUrl(p)}" alt=""><button data-xrm="${i}" title="Remove">×</button></div>`).join("") +
+        `<label class="add-images">${icon.image}<b>Add reference images</b><span class="muted">or drop / paste them here</span><input type="file" accept="image/*" multiple hidden></label>`;
+      $$("[data-xrm]", r).forEach((b) => b.onclick = () => { extra.splice(+b.dataset.xrm, 1); drawExtra(); });
+      const input = $("input", r);
+      input.onchange = () => addExtra([...input.files]);
+    };
+    const addExtra = async (files) => {
+      for (const f of files.filter((f) => f.type.startsWith("image/"))) {
+        try { extra.push((await api("/api/upload", f, { filename: f.name })).path); } catch (err) { toast(err.message, true); }
+      }
+      drawExtra();
+    };
+    box.ondragover = (ev) => { ev.preventDefault(); box.classList.add("over"); };
+    box.ondragleave = (ev) => { if (!box.contains(ev.relatedTarget)) box.classList.remove("over"); };
+    box.ondrop = (ev) => { ev.preventDefault(); ev.stopPropagation(); box.classList.remove("over"); addExtra([...ev.dataTransfer.files]); };
+    box.onpaste = (ev) => { const fs = [...(ev.clipboardData?.files || [])]; if (fs.length) { ev.preventDefault(); ev.stopPropagation(); addExtra(fs); } };
+    drawExtra();
     const go = () => {
       const text = $("#g-edit-text", box).value;
       if (!text.trim()) { toast("Describe the change first.", true); return; }
-      run({ prompt: text, target: $("#g-edit-prov", box).value, refs: [src], n: 1 });
+      run({ prompt: text, target: $("#g-edit-prov", box).value, refs: [src, ...extra], n: 1 });
     };
     $("#g-edit-cancel", box).onclick = () => box.classList.add("hidden");
     $("#g-edit-run", box).onclick = go;

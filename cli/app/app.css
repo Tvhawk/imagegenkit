@@ -153,6 +153,8 @@ table.list img { width: 40px; height: 40px; object-fit: cover; border-radius: 6p
 .lb-edit { position: absolute; z-index: 2; bottom: 12px; right: 16px; background: rgba(0,0,0,.55); color: #fff; border-color: rgba(255,255,255,.15); }
 .edit-req { display: flex; gap: 16px; align-items: flex-start; border: 1px solid var(--line); border-radius: 14px; padding: 14px; background: var(--card2); }
 .edit-req > img { width: 120px; height: 120px; object-fit: cover; border-radius: 10px; cursor: zoom-in; flex: none; }
+.edit-refs { padding: 0; }
+.edit-req.over { outline: 2px dashed var(--accent, #8b5cf6); outline-offset: 2px; }
 .edit-main { flex: 1; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .edit-title { display: flex; align-items: center; gap: 6px; }
 .edit-title svg { width: 16px; height: 16px; }
