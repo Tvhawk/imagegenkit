@@ -34,6 +34,7 @@ function esc(s) { return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&am
 function h(html) { const t = document.createElement("template"); t.innerHTML = html.trim(); return t.content.firstElementChild; }
 const money = (v) => "$" + (v || 0).toFixed(v && v < 1 ? (v < 0.1 ? 3 : 2) : 2);
 const icon = {
+  pencil: '<svg viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13.5 6.5l4 4"/></svg>',
   spark: '<svg viewBox="0 0 24 24"><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"/></svg>',
   dollar: '<svg viewBox="0 0 24 24"><path d="M12 3v18M16.5 7.5c0-1.7-2-3-4.5-3s-4.5 1.3-4.5 3 2 2.6 4.5 3 4.5 1.3 4.5 3.2-2 3-4.5 3-4.5-1.3-4.5-3"/></svg>',
   image: '<svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="9" cy="10" r="1.8"/><path d="M4 18l5-5 4 4 3-3 4 4"/></svg>',
@@ -284,7 +285,7 @@ function renderHistory() {
 function modal(html, onClose) {
   const back = h(`<div class="modal-back"><div class="modal">${html}</div></div>`);
   const close = () => { back.remove(); document.removeEventListener("keydown", key); onClose && onClose(); };
-  const key = (ev) => { if (ev.key === "Escape") close(); };
+  const key = (ev) => { if (ev.key === "Escape" && back === $("#modal-root").lastElementChild) close(); };  // only the top one
   back.addEventListener("mousedown", (ev) => { if (ev.target === back) close(); });
   document.addEventListener("keydown", key);
   $("#modal-root").appendChild(back);
@@ -303,7 +304,7 @@ function openDetail(id, i) {
     <div class="modal-body"><div class="detail">
       <div class="big">${shown ? `<div class="zoom ${e.params?.background === "transparent" ? "checker" : ""}" title="Scroll to zoom, drag to move, double-click to reset"><img src="${fileUrl(shown)}" alt="" draggable="false"><span class="zoom-pct"></span></div>` : '<div class="empty">The file was deleted.</div>'}
         <div class="row">${exists && out ? `<button class="btn small" data-a="open">${icon.open}Open</button><button class="btn small" data-a="reveal">${icon.folder}Show in folder</button>` : ""}
-          <button class="btn small" data-a="copy">${icon.copy}Copy prompt</button>${exists && out ? `<button class="btn small" data-a="ref">${icon.ref}Use as reference</button>` : ""}</div>
+          <button class="btn small" data-a="copy">${icon.copy}Copy prompt</button>${exists && out ? `<button class="btn small" data-a="ref">${icon.ref}Use as reference</button><button class="btn small" data-a="reqedit">${icon.pencil}Request edit</button>` : ""}</div>
         ${(e.outputs || []).length > 1 ? `<div class="row">${e.outputs.map((_, j) => `<button class="btn small ${j === i ? "primary" : ""}" data-j="${j}">${j + 1}</button>`).join("")}</div>` : ""}
       </div>
       <div class="field"><div class="prompt-box">${esc(e.prompt)}</div>
@@ -323,6 +324,7 @@ function openDetail(id, i) {
       if (a === "reveal") await api("/api/reveal", { path: out });
       if (a === "copy") { await navigator.clipboard.writeText(e.prompt || ""); toast("Prompt copied"); }
       if (a === "ref") { m.close(); openGenerate({ refs: [out] }); }
+      if (a === "reqedit") { m.close(); openGenerate({ prompt: e.prompt || "", aspect: e.params?.aspect || "", editSrc: out }); }
       if (a === "edit" || a === "again") {
         m.close();
         const target = e.task || e.provider;
@@ -335,6 +337,39 @@ function openDetail(id, i) {
   $$("[data-j]", m.el).forEach((b) => b.onclick = () => { m.close(); openDetail(id, +b.dataset.j); });
   const z = $(".zoom", m.el);
   if (z) zoomable(z);
+}
+
+// Full-window viewer over whatever is open: zoom like the detail view, arrows/keys step through `paths`.
+function lightbox(paths, i, onEdit) {
+  const many = paths.length > 1;
+  const nav = (ev) => {
+    if (back !== $("#modal-root").lastElementChild) return;
+    if (ev.key === "ArrowLeft") show(i - 1);
+    if (ev.key === "ArrowRight") show(i + 1);
+  };
+  const m = modal(`<div class="lb">
+      <div class="lb-stage"></div>
+      <button class="btn icon lb-x" title="Close (Esc)" data-close>${icon.x}</button>
+      ${onEdit ? `<button class="btn lb-edit" title="Describe a change to this image">${icon.pencil}Request edit</button>` : ""}
+      ${many ? `<button class="btn icon lb-prev" title="Previous (←)">‹</button><button class="btn icon lb-next" title="Next (→)">›</button><div class="lb-count"></div>` : ""}
+    </div>`, () => document.removeEventListener("keydown", nav));
+  const back = m.el;
+  back.classList.add("lb-back");
+  back.addEventListener("mousedown", (ev) => { if (ev.target.classList.contains("lb") || ev.target.classList.contains("lb-stage")) m.close(); });
+  function show(j) {
+    i = (j + paths.length) % paths.length;
+    const stage = $(".lb-stage", back);
+    stage.innerHTML = `<div class="zoom" title="Scroll to zoom, drag to move, double-click to reset"><img src="${fileUrl(paths[i])}" alt="" draggable="false"><span class="zoom-pct"></span></div>`;
+    zoomable($(".zoom", stage));
+    if (many) $(".lb-count", back).textContent = `${i + 1} / ${paths.length}`;
+  }
+  if (onEdit) $(".lb-edit", back).onclick = () => { m.close(); onEdit(paths[i]); };
+  if (many) {
+    $(".lb-prev", back).onclick = () => show(i - 1);
+    $(".lb-next", back).onclick = () => show(i + 1);
+    document.addEventListener("keydown", nav);
+  }
+  show(i);
 }
 
 // Scroll-wheel zoom toward the cursor, drag to pan, double-click to toggle.
@@ -428,6 +463,7 @@ function openGenerate(init = {}, autoRun = false) {
         </div>
       </div>` : `<div class="empty" style="padding:20px">No provider is ready yet. <a href="#" id="g-setup">Connect one in Settings</a>.</div>`}
       <div class="stage hidden" id="g-stage"></div>
+      <div class="edit-req hidden" id="g-edit"></div>
     </div>
     <div class="modal-foot"><button class="btn" id="g-more-btn"><svg viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg>More</button>
       <span class="muted grow" id="g-summary"></span><button class="btn hidden" id="g-cancel">Stop</button><button class="btn primary" id="g-run">${icon.spark}Generate</button></div>`,
@@ -505,11 +541,40 @@ function openGenerate(init = {}, autoRun = false) {
   $("#g-prompt", el).focus();
   if (!ready.length) $("#g-run", el).disabled = true;
 
-  async function run() {
+  // "Request edit": describe a change to one result; it's sent with that image as the reference, to a provider that edits.
+  const editors = () => ready.filter((p) => p.edits);
+  function openEdit(src) {
+    const eds = editors(), box = $("#g-edit", el);
+    if (!eds.length) { toast("None of your ready providers can edit images.", true); return; }
+    const pick = (eds.find((p) => p.name === g.provider) || eds.find((p) => p.name === st.tasks.edit?.provider) || eds[0]).name;
+    box.classList.remove("hidden");
+    box.innerHTML = `<img src="${fileUrl(src)}" alt="" title="Click to view larger">
+      <div class="edit-main"><div class="edit-title">${icon.pencil}<b>Request an edit</b><span class="muted small">to this image</span></div>
+        <textarea id="g-edit-text" placeholder="What should change? e.g. make the flag bigger, change the text to …"></textarea>
+        <div class="row"><select id="g-edit-prov" title="Provider for the edit">${eds.map((p) => `<option value="${esc(p.name)}" ${p.name === pick ? "selected" : ""}>${esc(p.label)}</option>`).join("")}</select>
+          <span class="grow"></span><button class="btn" id="g-edit-cancel">Cancel</button><button class="btn primary" id="g-edit-run">${icon.pencil}Apply edit</button></div></div>`;
+    $("img", box).onclick = () => lightbox([src], 0);
+    const go = () => {
+      const text = $("#g-edit-text", box).value;
+      if (!text.trim()) { toast("Describe the change first.", true); return; }
+      run({ prompt: text, target: $("#g-edit-prov", box).value, refs: [src], n: 1 });
+    };
+    $("#g-edit-cancel", box).onclick = () => box.classList.add("hidden");
+    $("#g-edit-run", box).onclick = go;
+    $("#g-edit-text", box).addEventListener("keydown", (ev) => { if (ev.key === "Enter" && (ev.ctrlKey || ev.metaKey)) go(); });
+    box.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    $("#g-edit-text", box).focus();
+  }
+  if (init.editSrc) openEdit(init.editSrc);
+
+  async function run(over = null) {
     if (!g.provider) return;
     const body = { prompt: $("#g-prompt", el).value, target: g.provider, refs: g.refs, aspect: g.aspect, n: g.n,
-      quality: g.quality, resolution: g.resolution, background: g.background };
+      quality: g.quality, resolution: g.resolution, background: g.background, ...(over || {}) };
+    g.runLabel = (st.providers.find((p) => p.name === body.target) || {}).label || "";
     if (!body.prompt.trim()) { toast("Describe the image first.", true); return; }
+    if (over) $("#g-edit", el).classList.add("hidden");
+    $("#g-edit-run", el)?.setAttribute("disabled", "");
     const stage = $("#g-stage", el);
     stage.classList.remove("hidden");
     stage.innerHTML = '<div class="log" id="g-log"><span class="spinner"></span> Starting…</div>';
@@ -527,11 +592,12 @@ function openGenerate(init = {}, autoRun = false) {
     try { j = await api(`/api/jobs/${id}`); } catch (err) { return; }
     const logEl = $("#g-log", el);
     if (logEl) logEl.textContent = j.lines.slice(-8).join("\n") || "Working…";
-    $("#g-sub", el).textContent = `${prov().label || ""} · ${Math.round(j.seconds)} s`;
+    $("#g-sub", el).textContent = `${g.runLabel || prov().label || ""} · ${Math.round(j.seconds)} s`;
     if (j.status !== "running") { clearInterval(g.timer); finish(j); }
   }
   async function finish(j) {
     $("#g-run", el).disabled = false; $("#g-cancel", el).classList.add("hidden");
+    $("#g-edit-run", el)?.removeAttribute("disabled");
     const ok = j.status === "done" && j.outputs.length;
     $("#g-pill", el).innerHTML = `<span class="status-pill ${ok ? "done" : "failed"}">${ok ? "Done" : j.status === "cancelled" ? "Stopped" : "Failed"}</span>`;
     $("#g-sub", el).textContent = ok ? `${j.outputs.length} image${j.outputs.length > 1 ? "s" : ""} in ${Math.round(j.seconds)} s` : "Describe an image, pick a provider.";
@@ -539,9 +605,12 @@ function openGenerate(init = {}, autoRun = false) {
     const stage = $("#g-stage", el);
     if (!ok) { stage.innerHTML = `<div class="log" style="color:var(--bad)">${esc(j.lines.slice(-6).join("\n") || "Something went wrong.")}</div>`; return; }
     await refreshLog();
-    stage.innerHTML = j.outputs.map((p, i) => `<div class="result"><img src="${fileUrl(p)}" alt=""><div class="row">
+    stage.innerHTML = j.outputs.map((p, i) => `<div class="result"><img src="${fileUrl(p)}" alt="" title="Click to view larger" data-v="${i}"><div class="row">
       <button class="btn small icon" title="Open" data-o="${i}">${icon.open}</button><button class="btn small icon" title="Show in folder" data-r="${i}">${icon.folder}</button>
-      <button class="btn small icon" title="Copy image path" data-c="${i}">${icon.copy}</button><button class="btn small icon" title="Use as reference" data-u="${i}">${icon.ref}</button></div></div>`).join("");
+      <button class="btn small icon" title="Copy image path" data-c="${i}">${icon.copy}</button><button class="btn small icon" title="Use as reference" data-u="${i}">${icon.ref}</button>
+      ${editors().length ? `<button class="btn small" title="Describe a change to this image" data-e="${i}">${icon.pencil}Edit</button>` : ""}</div></div>`).join("");
+    $$("img[data-v]", stage).forEach((im) => im.onclick = () => lightbox(j.outputs, +im.dataset.v, editors().length ? openEdit : null));
+    $$("[data-e]", stage).forEach((b) => b.onclick = () => openEdit(j.outputs[+b.dataset.e]));
     $$("[data-o]", stage).forEach((b) => b.onclick = () => api("/api/open", { path: j.outputs[+b.dataset.o] }).catch((e) => toast(e.message, true)));
     $$("[data-r]", stage).forEach((b) => b.onclick = () => api("/api/reveal", { path: j.outputs[+b.dataset.r] }).catch((e) => toast(e.message, true)));
     $$("[data-c]", stage).forEach((b) => b.onclick = async () => { await navigator.clipboard.writeText(j.outputs[+b.dataset.c]); toast("Path copied"); });
